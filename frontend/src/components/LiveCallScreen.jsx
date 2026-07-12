@@ -1,10 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import VirtualCompanion from '../avatar/VirtualCompanion.jsx'
+import AnimeAvatarStage from './AnimeAvatarStage.jsx'
 import CompanionSelector from './CompanionSelector.jsx'
 import VoiceSelector from './VoiceSelector.jsx'
 import { useChat } from '../context/ChatContext.jsx'
-import { transcribeAudio } from '../api/asrApi.js'
-import { requestAvatarAction, sendChatMessageStream } from '../api/memoryApi.js'
+import { sendChatMessageStream } from '../api/memoryApi.js'
 import detectAvatarMood from '../utils/avatarMood.js'
 import { guardAnswer } from '../utils/languageGuard.js'
 import {
@@ -13,15 +12,13 @@ import {
   subscribeSpeaking,
 } from '../utils/voiceEngine.js'
 import {
-  startVad,
-  startBrowserSR,
-  stopAll as stopTranscribing,
-  subscribeActiveState,
-  getActiveState,
-  getTranscriberMode,
-  hasBrowserSpeechRecognition,
-  TRANSCRIBER_MODE,
-} from '../utils/activeTranscriber.js'
+  startVadLiveCall,
+  stopVadLiveCall,
+  subscribePipelineState,
+  getPipelineState,
+  isPipelineActive,
+  PIPELINE_STATE,
+} from '../utils/vadLiveCall.js'
 import {
   hasTempImport,
   getTempImportMeta,
@@ -91,7 +88,6 @@ export default function LiveCallScreen() {
   const [callState, setCallState] = useState(CALL_STATE.IDLE)
   const [avatarState, setAvatarState] = useState('idle')
   const [avatarMood, setAvatarMood] = useState('calm')
-  const [avatarPlan, setAvatarPlan] = useState(null)
   const [lastUserText, setLastUserText] = useState('')
   const [lastAiText, setLastAiText] = useState('')
   const [partialText, setPartialText] = useState('')
@@ -130,8 +126,8 @@ export default function LiveCallScreen() {
   useEffect(() => subscribeSpeaking(setSpeaking), [])
 
   useEffect(() => {
-    const unsub = subscribeActiveState((state) => {
-      addDebug(`recognition=${state}`)
+    const unsub = subscribePipelineState((state) => {
+      addDebug(`pipeline=${state}`)
     })
     return unsub
   }, [addDebug])
@@ -140,7 +136,7 @@ export default function LiveCallScreen() {
     return () => {
       clearPhraseTimer()
       cancelActiveResponse('unmount')
-      stopTranscribing()
+      stopVadLiveCall()
       stopSpeaking()
     }
   }, [])
@@ -206,7 +202,6 @@ export default function LiveCallScreen() {
     if (!hasTempImport()) return null
     return {
       enabled: true,
-      session_id: getTempImportMeta()?.session_id || '',
       file_name: getTempImportMeta()?.file_name || '',
       summary: getTempImportMeta()?.summary || '',
       style_profile: {
@@ -267,7 +262,6 @@ export default function LiveCallScreen() {
     setPartialText('')
     setLastUserText(transcript)
     setLastAiText('')
-    setAvatarPlan({ mood: avatarMood, movement: 'listening', gesture: 'attentive' })
     addLog('user', transcript)
     transitionCallState(CALL_STATE.THINKING)
     setAvatarState('thinking')
@@ -333,15 +327,6 @@ export default function LiveCallScreen() {
           if (responseGenerationRef.current !== generationId) return
           addDebug(`retrieval_ms=${trace?.retrieval_ms || trace?.ms || 0}`)
         },
-        onAvatarAction: (plan) => {
-          if (responseGenerationRef.current !== generationId) return
-          setAvatarPlan(plan || null)
-          if (plan?.mood) {
-            mood = plan.mood
-            setAvatarMood(plan.mood)
-          }
-          addDebug(`avatar_action=${plan?.movement || plan?.gesture || plan?.mood || 'plan'}`)
-        },
         onDone: (done) => {
           if (responseGenerationRef.current !== generationId) return
           if (finalHandled && !done?.answer) return
@@ -351,31 +336,9 @@ export default function LiveCallScreen() {
           fullAnswer = safeAnswer
           retrievedMemories = done?.retrieved_memories || retrievedMemories
           mood = detectAvatarMood(safeAnswer, retrievedMemories)
-          if (done?.avatar_action_plan) {
-            setAvatarPlan(done.avatar_action_plan)
-            if (done.avatar_action_plan.mood) mood = done.avatar_action_plan.mood
-          }
-          setAvatarMood(mood)
           setLastAiText(safeAnswer)
           addLog('assistant', safeAnswer)
           addDebug(`stream_done chars=${safeAnswer.length}`)
-
-          void requestAvatarAction({
-            answer: safeAnswer,
-            retrievedMemories,
-            companionType: companionRef.current || 'female',
-          }).then((result) => {
-            if (responseGenerationRef.current !== generationId) return
-            if (!result?.ok || !result.plan) return
-            setAvatarPlan(result.plan)
-            if (result.plan.mood) {
-              mood = result.plan.mood
-              setAvatarMood(result.plan.mood)
-            }
-            addDebug(`motion_director=${result.plan.director || 'instant_rules'}`)
-          }).catch((error) => {
-            addDebug(`motion_director_error=${error?.message || 'unavailable'}`)
-          })
 
           if (addMessage) {
             const requestId = done?.request_id || `live_${Date.now()}`
@@ -494,34 +457,12 @@ export default function LiveCallScreen() {
     transitionCallState(CALL_STATE.ERROR)
   }
 
-  async function handleSpeechAudio(audioBlob, sessionToken) {
-    if (callStateRef.current === CALL_STATE.ENDED) return
-    setPartialText('Transcribing...')
-    addDebug(`asr_audio_bytes=${audioBlob?.size || 0}`)
-    const result = await transcribeAudio(audioBlob)
-    if (callSessionRef.current?.token !== sessionToken) return
-    if (result.ok && result.transcript) {
-      addDebug(`asr_model=${result.asr_model || 'backend'}`)
-      handleFinalTranscript(result.transcript)
-      return
-    }
-    setPartialText('')
-    addDebug(`asr_failed=${result.error || result.code || 'unknown'}`)
-    handleSpeechError({
-      code: result.code || 'ASR_FAILED',
-      message: result.fallback
-        ? 'Backend ASR is unavailable. Install FunASR/SenseVoice dependencies, or use browser fallback.'
-        : (result.error || 'ASR failed.'),
-    })
-  }
-
   async function startCall() {
     if (!companion) return
     setSenderror('')
     setLastUserText('')
     setLastAiText('')
     setPartialText('')
-    setAvatarPlan(null)
     setDebug([])
     callLogRef.current = []
     setCallLog([])
@@ -531,74 +472,51 @@ export default function LiveCallScreen() {
     callSessionRef.current = { token: `call_${Date.now()}`, startedAt: Date.now() }
     const sessionToken = callSessionRef.current.token
 
-    const vadResult = await startVad({
+    const result = await startVadLiveCall({
       onSpeechStart: () => {
         if (callSessionRef.current?.token !== sessionToken) return
         handleSpeechStart()
       },
-      onSpeechEnd: (audioBlob) => {
+      onInterim: (text) => {
         if (callSessionRef.current?.token !== sessionToken) return
-        handleSpeechAudio(audioBlob, sessionToken)
+        handleInterimTranscript(text)
+      },
+      onSpeechEnd: (text, meta) => {
+        if (callSessionRef.current?.token !== sessionToken) return
+        addDebug(`asr_model=${meta?.asr_model || 'unknown'}`)
+        handleFinalTranscript(text)
       },
       onError: (e) => {
         if (callSessionRef.current?.token !== sessionToken) return
-        addDebug(`vad_error=${e?.message || e?.code || 'unknown'}`)
+        handleSpeechError(e)
       },
     })
 
-    let result = vadResult
-    if (!vadResult.ok) {
-      if (!hasBrowserSpeechRecognition()) {
-        setSenderror('Live speech is not available. VAD failed and browser speech fallback is unavailable.')
-        transitionCallState(CALL_STATE.ERROR)
-        return
-      }
-      addDebug(`vad_fallback_browser_sr=${vadResult.error || 'init_failed'}`)
-      result = startBrowserSR({
-        onSpeechStart: () => {
-          if (callSessionRef.current?.token !== sessionToken) return
-          handleSpeechStart()
-        },
-        onInterim: (text) => {
-          if (callSessionRef.current?.token !== sessionToken) return
-          handleInterimTranscript(text)
-        },
-        onFinal: (text) => {
-          if (callSessionRef.current?.token !== sessionToken) return
-          handleFinalTranscript(text)
-        },
-        onError: (e) => {
-          if (callSessionRef.current?.token !== sessionToken) return
-          handleSpeechError(e)
-        },
-      })
-    }
+    if (callSessionRef.current?.token !== sessionToken) return
 
     if (result.ok) {
-      const mode = getTranscriberMode()
-      addDebug(`transcriber=${mode}`)
-      if (mode === TRANSCRIBER_MODE.VAD) {
-        addDebug('asr_route=backend_sensevoice')
-      }
       transitionCallState(CALL_STATE.LISTENING)
       setAvatarState('listening')
+      addDebug('vad_started')
     } else {
       transitionCallState(CALL_STATE.ERROR)
-      setSenderror('Failed to start microphone: ' + (result.error || 'unknown'))
+      const errMsg = result.error === 'not_supported'
+        ? 'VAD is not available in this browser. Use Chrome, Edge, or Firefox.'
+        : 'Failed to start microphone: ' + (result.error || 'unknown')
+      setSenderror(errMsg)
     }
   }
 
   function endCall() {
     addDebug('end_call')
     cancelActiveResponse('end_call')
-    stopTranscribing()
+    stopVadLiveCall()
     stopSpeaking()
     callSessionRef.current = null
     processingRef.current = false
     setPartialText('')
     transitionCallState(CALL_STATE.ENDED)
     setAvatarState('idle')
-    setAvatarPlan(null)
   }
 
   function sendTyped() {
@@ -612,7 +530,7 @@ export default function LiveCallScreen() {
   function resetCall() {
     addDebug('reset')
     cancelActiveResponse('reset')
-    stopTranscribing()
+    stopVadLiveCall()
     stopSpeaking()
     callSessionRef.current = null
     processingRef.current = false
@@ -620,7 +538,6 @@ export default function LiveCallScreen() {
     setPartialText('')
     transitionCallState(CALL_STATE.IDLE)
     setAvatarState('idle')
-    setAvatarPlan(null)
   }
 
   const isRunning = callState !== CALL_STATE.IDLE && callState !== CALL_STATE.ENDED
@@ -631,13 +548,11 @@ export default function LiveCallScreen() {
         <div className="livecall-main">
           <div className="livecall-stage">
             {companion ? (
-              <VirtualCompanion
+              <AnimeAvatarStage
                 companion={companion}
                 state={avatarState}
                 mood={avatarMood}
                 isSpeaking={speaking && !muted}
-                avatarPlan={avatarPlan}
-                variant="livecall"
               />
             ) : (
               <div className="livecall-no-comp"><p>Choose a companion to start.</p></div>
@@ -706,7 +621,7 @@ export default function LiveCallScreen() {
           {showDebug && (
             <div className="livecall-debug">
               <div>Status: {callState} | Speak: {speaking ? '✅' : '❌'} | Proc: {processingRef.current ? '✅' : '❌'}</div>
-              <div>Recognition: {getActiveState()} | Mode: {getTranscriberMode()}</div>
+              <div>Pipeline: {getPipelineState()}</div>
               <div className="debug-log">{debug.map((d, i) => <div key={i} className="debug-line"><span className="debug-t">{d.t}</span> {d.msg}</div>)}</div>
             </div>
           )}
