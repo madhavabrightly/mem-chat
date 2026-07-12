@@ -319,6 +319,7 @@ export async function sendChatMessageStream({
   history = [],
   tempContext = null,
   voiceMode = false,
+  styleHint = null,
   onToken,
   onTrace,
   onDone,
@@ -341,6 +342,9 @@ export async function sendChatMessageStream({
   const body = { question, history, companion_type: companionType, voice_mode: voiceMode }
   if (tempContext) {
     body.temporary_context = tempContext
+  }
+  if (styleHint) {
+    body.style_hint = styleHint
   }
 
   try {

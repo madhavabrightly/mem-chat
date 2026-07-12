@@ -5,6 +5,7 @@ import RAGTracePanel from './RAGTracePanel.jsx'
 import detectMemoryIntent from '../utils/memoryDetector.js'
 import detectAvatarMood from '../utils/avatarMood.js'
 import { guardAnswer } from '../utils/languageGuard.js'
+import { buildStyleHint } from '../utils/nlpCorpus.js'
 import {
   getTempImportMeta,
   getTempImportData,
@@ -170,6 +171,7 @@ export default function ChatScreen({ onAvatarState, onAvatarMood, onLastAnswer, 
       companionType: requestPayload.companionType,
       history: requestPayload.history,
       tempContext: requestPayload.tempCtx,
+      styleHint: buildStyleHint(text),
       signal: abortController.signal,
       onToken: (delta) => {
         if (activeAbortRef.current.get(streamingId) !== abortController) return

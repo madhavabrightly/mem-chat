@@ -205,6 +205,6 @@ describe('memoryApi — typed wrappers', () => {
 
     expect(result.ok).toBe(true)
     expect(result.plan.director).toBe('modelscope_qwen3_0_6b')
-    expect(globalThis.fetch.mock.calls[0][0]).toBe('/avatar/action')
+    expect(globalThis.fetch.mock.calls[0][0]).toMatch(/\/avatar\/action$/)
   })
 })

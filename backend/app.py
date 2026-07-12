@@ -208,6 +208,7 @@ class ChatRequest(BaseModel):
     companion_type: str = "female"
     temporary_context: dict = None
     voice_mode: bool = False
+    style_hint: str | None = None
 
 class ChatResponse(BaseModel):
     answer: str
@@ -497,7 +498,8 @@ async def chat(req: ChatRequest):
         temp_context_section = _build_temp_context_section(req.temporary_context, question)
 
         response_style = _voice_response_style() if req.voice_mode else "Respond warmly and briefly."
-        user_msg = f"Relevant memories:\n{context}\n\nUser: {question}\n\n{response_style}{rule_instruction}{temp_context_section}"
+        style_hint_section = f"\n\nStyle hint: {req.style_hint}" if req.style_hint else ""
+        user_msg = f"Relevant memories:\n{context}\n\nUser: {question}\n\n{response_style}{style_hint_section}{rule_instruction}{temp_context_section}"
 
         history = [msg.model_dump() for msg in req.history[-6:]]
         history.append({"role": "user", "content": user_msg})
@@ -676,6 +678,55 @@ async def chat_stream(req: ChatRequest):
 def reload_memory():
     count = rebuild_vector_store()
     return {"status": "ok", "memories_indexed": count}
+
+
+# ── Session memory endpoints (fast context retrieval) ─────────────
+@app.get("/session/recent")
+def session_recent(n: int = 10, source: str | None = None):
+    """Return the last N session turns (JSON)."""
+    try:
+        from backend.core.session_memory import get_recent_turns
+        turns = get_recent_turns(n=n, source=source)
+        return {"ok": True, "turns": turns, "count": len(turns)}
+    except Exception as exc:
+        logger.warning("[SESSION] recent failed: %s", exc)
+        return {"ok": False, "error": str(exc), "turns": []}
+
+
+@app.get("/session/context")
+def session_context(n: int = 6, max_chars_per_turn: int = 200):
+    """Return formatted recent context string for LLM prompts."""
+    try:
+        from backend.core.session_memory import get_recent_context
+        ctx = get_recent_context(n=n, max_chars_per_turn=max_chars_per_turn)
+        return {"ok": True, "context": ctx}
+    except Exception as exc:
+        logger.warning("[SESSION] context failed: %s", exc)
+        return {"ok": False, "error": str(exc), "context": ""}
+
+
+@app.post("/session/clear")
+def session_clear():
+    """Clear all session memory."""
+    try:
+        from backend.core.session_memory import clear_session
+        clear_session()
+        return {"ok": True}
+    except Exception as exc:
+        logger.warning("[SESSION] clear failed: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
+@app.get("/session/stats")
+def session_stats():
+    """Return session memory statistics."""
+    try:
+        from backend.core.session_memory import get_stats
+        stats = get_stats()
+        return {"ok": True, "stats": stats}
+    except Exception as exc:
+        logger.warning("[SESSION] stats failed: %s", exc)
+        return {"ok": False, "error": str(exc), "stats": {}}
 
 
 # ── Import endpoint (WhatsApp TXT / JSON) ──────────────────────────
