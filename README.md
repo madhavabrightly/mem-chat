@@ -4,7 +4,9 @@
 
 An AI-powered digital memory twin that stores fictional personal memories, retrieves relevant ones via embeddings and RAG, generates warm human-like responses, and provides real-time voice calls with VAD+ASR+TTS — all running on **AMD ROCm** compute.
 
-**Live demo:** https://sweet-overall-county-responsible.trycloudflare.com
+**Live demo:** https://gsm-traveling-delivering-coalition.trycloudflare.com
+
+**GitHub:** https://github.com/madhavabrightly/twin-ai
 
 ---
 
@@ -24,13 +26,14 @@ Every chat response includes a transparent "How This Answer Was Generated" panel
 
 ### 3. Real-Time Voice Call Pipeline
 Full live call with VAD detection → SenseVoice ASR → /chat RAG → TTS speech → avatar reaction:
-- Voice Activity Detection via `@ricky0123/vad-web` with session tokens and stale-closure prevention
-- Backend SenseVoiceSmall ASR for transcription
+- **VAD + Backend ASR pipeline** (`vadLiveCall.js`) — combines `@ricky0123/vad-web` browser-side voice activity detection with backend SenseVoiceSmall ASR for reliable transcription in all browsers (Chrome, Edge, Firefox, Safari)
+- Audio validation (minimum samples, non-silent check) prevents misfires
 - AbortController cancellation for every stage (VAD, ASR, chat, TTS)
-- Explicit state machine (9 states: idle → requesting_mic → listening → user_speaking → transcribing → sending_to_chat → ai_thinking → ai_speaking → listening loop)
-- Barge-in support: user speech interrupts AI speaking immediately
+- Explicit state machine (8 states: idle → initializing → listening → speech_detected → transcribing → paused → stopping → error)
+- **Natural barge-in**: VAD runs continuously during AI response — when user speaks, TTS stops immediately and switches to listening mode (feels like a real phone call)
 - Session isolation: each call gets a unique session token; results from old calls never affect active calls
 - TTS watchdog: 15-second timeout prevents stuck speech from blocking the pipeline
+- Proactive AI: asks contextual questions every 45s of silence, "where are you baby" after 5min idle
 
 ### 4. Consent & Safety Guardrail
 A clear ethical notice displayed prominently:
@@ -70,6 +73,27 @@ Every failed message stores a complete `retry_payload` including:
 - Temporary context reference
 
 The Retry button calls `retryMessage(messageId)` which resends the original payload — never the cleared input field.
+
+### 9. NLP Corpus Style Intelligence
+The companion adapts its speaking style based on casual dialogue patterns from the `nlp-corpus` dataset:
+- Detects casual markers (contractions, slang, informal phrases)
+- Builds a `style_hint` that guides the LLM to match the user's tone
+- Warm, natural responses that feel like talking to a close friend
+
+### 10. Summarise Command
+Say "summarise", "summarize", "recap", "tldr", or "catch me up" to get:
+- **Normal chat**: structured summary of recent turns + relevant memories + LLM-generated recap
+- **Imported WhatsApp/JSON**: speaker breakdown, key moments, natural summary of the conversation
+- Works with both active session memory and imported chat history
+
+---
+
+## Recent Updates
+
+- **Live Call Fix**: Switched from unreliable browser `SpeechRecognition` to VAD + backend ASR pipeline. Works in all browsers, supports natural barge-in interrupt.
+- **Summarise Command**: Added "summarise" / "recap" / "tldr" detection for both normal chats and imported WhatsApp conversations.
+- **NLP Corpus Integration**: Added casual dialogue intelligence via `nlp-corpus` for warmer, more natural responses.
+- **GitHub Push**: Code now available at https://github.com/madhavabrightly/twin-ai
 
 ---
 
@@ -153,11 +177,13 @@ Input validation (sanitize, reject injection)
     ↓
 Optional memory-save detection (auto_memory_extractor)
     ↓
-VAD detection or typed input
+VAD detection (@ricky0123/vad-web) — vadLiveCall.js pipeline
     ↓
-SenseVoice ASR (backend) ↔ browser SpeechRecognition fallback
+Audio validation (min samples, non-silent check)
     ↓
-Fast route classification (greeting / memory / exact / app-identity)
+SenseVoice ASR (backend /asr/transcribe)
+    ↓
+Fast route classification (greeting / memory / exact / app-identity / summarise)
     ↓
 Hybrid retrieval (BM25 + dense embeddings + RRF fusion)
     ↓
@@ -165,7 +191,7 @@ ChromaDB cosine search (HNSW, ef_search=100, ef_construction=200)
     ↓
 Optional reranker (Qwen3-Reranker-0.6B)
     ↓
-Qwen2.5-7B-Instruct response generation
+Qwen2.5-7B-Instruct response generation (with style_hint from nlp-corpus)
     ↓
 Language guard (English-only enforcement)
     ↓
@@ -176,6 +202,8 @@ Avatar mood + animation plan (avatar_director.py)
 Browser TTS ↔ backend CosyVoice TTS
     ↓
 Return safely to listening / idle
+    ↓
+(VAD continues running → barge-in if user speaks during TTS)
 ```
 
 ### Backend Concurrency
@@ -306,8 +334,10 @@ projects/ai-chat/
 │   │   └── utils/
 │   │       ├── voiceEngine.js         # Browser TTS with op IDs, watchdog, reactive state
 │   │       ├── vadRecorder.js          # VAD with state machine, session tokens, audio validation
+│   │       ├── vadLiveCall.js          # VAD + backend ASR pipeline (live call)
 │   │       ├── liveSpeechRecognition.js # Browser SpeechRecognition fallback
 │   │       ├── activeTranscriber.js    # Mutual exclusion: VAD ↔ browser SR
+│   │       ├── nlpCorpus.js            # NLP corpus style intelligence
 │   │       ├── avatarMood.js          # Mood inference from answer
 │   │       ├── avatarActionPlan.js    # Avatar action plan generator
 │   │       ├── memoryDetector.js      # Memory save intent detection
@@ -382,7 +412,7 @@ cloudflared tunnel --url http://127.0.0.1:3090 --no-tls-verify
 
 ## Tests
 
-### Frontend (99 tests, 7 files)
+### Frontend (120 tests, 8 files)
 
 ```bash
 cd /workspace/projects/ai-chat/frontend
@@ -395,6 +425,7 @@ NODE_ENV=development npx vitest run
 | ChatContext.test.jsx | 12 | CRUD, persistence, validation, retry payloads |
 | voiceEngine.test.js | 17 | op IDs, callbacks, cancel, subscriptions |
 | vadRecorder.test.js | 13 | state machine, session isolation, stale callbacks |
+| vadLiveCall.test.js | 21 | VAD + backend ASR pipeline, barge-in, session tokens |
 | liveSpeechRecognition.test.js | 19 | support detection, state machine, callbacks |
 | activeTranscriber.test.js | 22 | mutual exclusion, pause/resume, subscriptions |
 | VirtualCompanion.test.jsx | 1 | 3D avatar rendering |
@@ -421,8 +452,13 @@ python -m pytest backend/tests/test_avatar_director.py -v
 | POST | /memories | Save a new memory (validated, atomic write, incremental ChromaDB) |
 | POST | /chat | RAG chat (async, semaphore-guarded, timeout 45s) |
 | POST | /chat/stream | SSE streaming chat |
+| POST | /asr/transcribe | Transcribe audio blob with SenseVoiceSmall |
 | POST | /reload-memory | Rebuild ChromaDB index |
 | POST | /memory/import/preview | Upload file → parse → preview |
+| GET | /session/recent | Recent session turns |
+| GET | /session/context | Recent session context string |
+| POST | /session/clear | Clear session memory |
+| GET | /session/stats | Session memory statistics |
 | GET | /{full_path:path} | SPA fallback (serves frontend) |
 
 ---
@@ -430,12 +466,15 @@ python -m pytest backend/tests/test_avatar_director.py -v
 ## Key Architecture Decisions
 
 - **No model training** — pre-trained models used as-is. Innovation is in the RAG architecture, real-time voice pipeline, consent-aware design, and AMD-powered inference.
-- **VAD + SenseVoice ASR** over browser SpeechRecognition — VAD (`@ricky0123/vad-web`) detects speech start/end reliably, backend SenseVoiceSmall provides proper ASR.
-- **State machine for live call** — explicit 9-state state machine prevents race conditions, stale closures, and resource leaks.
+- **VAD + SenseVoice ASR pipeline** — `vadLiveCall.js` combines `@ricky0123/vad-web` browser-side VAD with backend SenseVoiceSmall ASR. Works reliably in all browsers (Chrome, Edge, Firefox, Safari) unlike browser `SpeechRecognition` which has a 60s timeout and Firefox/Safari incompatibility.
+- **Natural barge-in** — VAD runs continuously during AI response. When user speaks, `onSpeechStart` fires → `cancelActiveResponse('barge_in')` stops TTS immediately and switches to listening mode.
+- **State machine for live call** — explicit 8-state state machine (idle → initializing → listening → speech_detected → transcribing → paused → stopping → error) prevents race conditions, stale closures, and resource leaks.
 - **Session tokens** — every VAD instance, ASR request, chat request, and TTS operation gets a unique token ensuring old callbacks never affect current state.
 - **Incremental ChromaDB** — saves use `upsert()` (idempotent) and bump memory version, no full rebuild.
 - **TTS watchdog** — 15-second timeout per utterance chunk prevents stuck speech from blocking the voice pipeline.
 - **SVG + Three.js hybrid** — SVG anime companion as instant fallback, Three.js 3D GLB for rich animation when available.
+- **NLP corpus style intelligence** — `nlpCorpus.js` detects casual dialogue patterns and builds a `style_hint` that guides the LLM to match the user's tone for warmer, more natural responses.
+- **Summarise command** — detects "summarise", "recap", "tldr", "catch me up" keywords and generates structured summaries for both normal chats and imported WhatsApp conversations.
 
 ---
 
