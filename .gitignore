@@ -68,3 +68,5 @@ Thumbs.db
 frontend/public/vad-assets/
 frontend/public/vad-assets/onnx/*.wasm
 frontend/public/vad-assets/onnx/*.jspi.wasm
+lacrimosa-live.glb
+*.glb
