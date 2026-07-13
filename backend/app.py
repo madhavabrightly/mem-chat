@@ -423,6 +423,21 @@ async def chat(req: ChatRequest):
     logger.info(f"[CHAT:{request_id}] received: {question[:80]}")
 
     register_request(request_id, "/chat")
+
+    # Step 0: Detect summarise/summary request — handle specially
+    if _is_summarise_request(question):
+        logger.info(f"[CHAT:{request_id}] summarise request detected")
+        try:
+            summary_answer = _handle_summarise(question, req)
+            return ChatResponse(
+                answer=summary_answer,
+                retrieved_memories=[],
+                compute_status={"route": "summarise", "request_id": request_id},
+                rag_trace={"route": "summarise", "source": "summarise_handler"},
+            )
+        except Exception as e:
+            logger.error(f"[CHAT:{request_id}] summarise failed: {e}")
+            # Fall through to normal chat if summarise handler fails
     t_start = time.time()
     retrieved = []
     answer = ""
@@ -885,6 +900,214 @@ def _build_temp_context_section(temp_ctx: dict, query: str = "") -> str:
                  "If the user asks about something from the imported chat, answer based on those messages. "
                  "Mirror the imported chat's warmth and casual rhythm, but do not claim to be a real person.")
     return "\n".join(parts)
+
+
+# ── Summarise handler ──────────────────────────────────────────────
+_SUMMARISE_KEYWORDS = (
+    "summarise", "summarize", "summary", "summaries",
+    "give me a summary", "give a summary", "quick summary",
+    "recap", "overview", "what did we talk", "what have we talked",
+    "tldr", "tl;dr", "brief me", "catch me up",
+)
+
+
+def _is_summarise_request(question: str) -> bool:
+    """Detect if the user is asking for a summary/recap."""
+    q = question.lower().strip()
+    if not q:
+        return False
+    # Direct keyword match
+    for kw in _SUMMARISE_KEYWORDS:
+        if kw in q:
+            return True
+    # Pattern: "summarise/summary of ..."
+    if any(q.startswith(p) for p in ("summarise ", "summarize ", "summary of", "recap of", "overview of", "tldr ")):
+        return True
+    return False
+
+
+def _handle_summarise(question: str, req: ChatRequest) -> str:
+    """
+    Build a comprehensive summary for the user.
+
+    Priority:
+      1. If temporary_context (imported chat) is present → summarise the imported messages
+      2. Otherwise → summarise recent session memory + retrieved memories
+    """
+    # Case 1: Imported chat context available
+    if req.temporary_context:
+        return _summarise_imported_chat(req.temporary_context, question)
+
+    # Case 2: Summarise recent session + memories
+    return _summarise_session_and_memories(question, req)
+
+
+def _summarise_imported_chat(temp_ctx: dict, question: str) -> str:
+    """Summarise an imported WhatsApp/JSON chat."""
+    file_name = temp_ctx.get("file_name", "imported chat")
+    session_id = temp_ctx.get("session_id", "")
+    chunks = temp_ctx.get("chunks", [])
+    style = temp_ctx.get("style_profile", {})
+
+    # Try to retrieve more relevant chunks from the import session
+    if session_id:
+        try:
+            from backend.services.memory_importer import search_session_messages
+            retrieved = search_session_messages(session_id, question or "summary", n_results=20)
+            if retrieved:
+                chunks = retrieved
+        except Exception as exc:
+            logger.warning("[SUMMARISE] import retrieval failed: %s", exc)
+
+    if not chunks:
+        return f"I don't have any messages from the imported chat ({file_name}) to summarise yet. Try importing the file again."
+
+    # Build a structured summary
+    speakers = {}
+    total_messages = len(chunks)
+    for c in chunks:
+        sp = c.get("speaker", "Unknown")
+        speakers[sp] = speakers.get(sp, 0) + 1
+
+    # Pick representative messages: first few, last few, and longest
+    sorted_chunks = sorted(chunks, key=lambda c: c.get("date", "") or c.get("line_number", 0))
+    first_msgs = sorted_chunks[:3]
+    last_msgs = sorted_chunks[-3:]
+    longest_msgs = sorted(chunks, key=lambda c: len(c.get("text", "")), reverse=True)[:3]
+
+    # Deduplicate
+    seen = set()
+    representative = []
+    for m in first_msgs + longest_msgs + last_msgs:
+        mid = m.get("id") or m.get("text", "")[:50]
+        if mid not in seen:
+            seen.add(mid)
+            representative.append(m)
+
+    tone = style.get("tone", temp_ctx.get("tone", "neutral"))
+    emotions = style.get("emotions", temp_ctx.get("emotions", []))
+
+    lines = []
+    lines.append(f"📋 **Summary of {file_name}**")
+    lines.append(f"• Total messages: {total_messages}")
+    if speakers:
+        speaker_list = ", ".join(f"{s} ({n})" for s, n in sorted(speakers.items(), key=lambda x: -x[1])[:5])
+        lines.append(f"• Speakers: {speaker_list}")
+    if tone and tone != "neutral":
+        lines.append(f"• Overall tone: {tone}")
+    if emotions:
+        lines.append(f"• Emotions detected: {', '.join(emotions[:5])}")
+    lines.append("")
+
+    lines.append("**Key moments:**")
+    for i, m in enumerate(representative[:6], 1):
+        speaker = m.get("speaker", "Unknown")
+        text = m.get("text", "")[:200]
+        date = m.get("date", "")
+        date_str = f" ({date})" if date else ""
+        lines.append(f"{i}. **{speaker}**{date_str}: {text}")
+    lines.append("")
+
+    # Use LLM to generate a natural-language summary if available
+    try:
+        from backend.models.llm_loader import generate_answer
+        context_text = "\n".join(
+            f"{m.get('speaker', '?')}: {m.get('text', '')}"
+            for m in chunks[:30]
+        )
+        prompt = (
+            "You are summarising an imported chat conversation. "
+            "Write a warm, concise 3-5 sentence summary that captures the main topics, "
+            "emotional tone, and any key events or decisions. "
+            "Do not use markdown headings. Write in flowing paragraphs.\n\n"
+            f"Chat ({file_name}):\n{context_text}\n\n"
+            "Summary:"
+        )
+        llm_summary = generate_answer(
+            "You are a warm, thoughtful summariser. Write naturally and conversationally.",
+            [{"role": "user", "content": prompt}],
+            max_new_tokens=200,
+            temperature=0.7,
+        )
+        if llm_summary and len(llm_summary.strip()) > 20:
+            lines.append("**In a nutshell:**")
+            lines.append(llm_summary.strip())
+    except Exception as e:
+        logger.warning(f"[SUMMARISE] LLM summary failed: {e}")
+
+    return "\n".join(lines)
+
+
+def _summarise_session_and_memories(question: str, req: ChatRequest) -> str:
+    """Summarise recent session turns + retrieved memories."""
+    from backend.core.session_memory import get_recent_turns, get_recent_context
+
+    # Get recent session turns
+    recent = get_recent_turns(n=10, source="chat")
+    context_str = get_recent_context(n=6, max_chars_per_turn=200)
+
+    # Retrieve relevant memories
+    try:
+        from backend.rag.retriever import retrieve_memories
+        retrieved = retrieve_memories(question or "summary of memories", n_results=8)
+    except Exception as e:
+        logger.warning(f"[SUMMARISE] memory retrieval failed: {e}")
+        retrieved = []
+
+    lines = []
+    lines.append("📋 **Here's a summary of what we've talked about:**")
+    lines.append("")
+
+    if context_str:
+        lines.append("**Recent conversation:**")
+        lines.append(context_str)
+        lines.append("")
+
+    if retrieved:
+        lines.append(f"**Relevant memories ({len(retrieved)} found):**")
+        for i, mem in enumerate(retrieved[:5], 1):
+            title = mem.get("title", "Memory")
+            category = mem.get("category", "")
+            cat_str = f" [{category}]" if category else ""
+            snippet = mem.get("full_text", mem.get("snippet", ""))[:200]
+            lines.append(f"{i}. **{title}**{cat_str}: {snippet}")
+        lines.append("")
+
+    if not context_str and not retrieved:
+        lines.append("We haven't talked about much yet! Send me a message or import a chat, and I'll be able to summarise it for you.")
+
+    # Use LLM for a natural summary
+    try:
+        from backend.models.llm_loader import generate_answer
+        parts = []
+        if context_str:
+            parts.append(f"Recent conversation:\n{context_str}")
+        if retrieved:
+            mem_text = "\n".join(f"- {m.get('title', '')}: {m.get('full_text', '')[:150]}" for m in retrieved[:5])
+            parts.append(f"Relevant memories:\n{mem_text}")
+        combined = "\n\n".join(parts) if parts else "No prior context."
+
+        prompt = (
+            "Write a warm, concise 3-5 sentence summary of our recent conversation and any relevant memories. "
+            "Highlight the main topics, emotional tone, and key points. "
+            "Do not use markdown headings. Write in flowing paragraphs.\n\n"
+            f"{combined}\n\n"
+            "Summary:"
+        )
+        llm_summary = generate_answer(
+            "You are a warm, thoughtful summariser. Write naturally and conversationally.",
+            [{"role": "user", "content": prompt}],
+            max_new_tokens=200,
+            temperature=0.7,
+        )
+        if llm_summary and len(llm_summary.strip()) > 20:
+            lines.append("**In a nutshell:**")
+            lines.append(llm_summary.strip())
+    except Exception as e:
+        logger.warning(f"[SUMMARISE] LLM summary failed: {e}")
+
+    return "\n".join(lines)
+
 
 # SPA fallback
 @app.get("/{full_path:path}")

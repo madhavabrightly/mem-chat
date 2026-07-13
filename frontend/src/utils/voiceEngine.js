@@ -9,8 +9,6 @@
  *   - Operation IDs prevent stale callbacks from firing after cancel
  */
 
-import { avatarEventBus } from '../avatar/AvatarEventBus.js'
-
 const STORAGE_MALE = 'memoryTwin.preferredMaleVoice'
 const STORAGE_FEMALE = 'memoryTwin.preferredFemaleVoice'
 
@@ -39,22 +37,6 @@ function notifySpeakingChange(speaking) {
   lastSpeakingState = speaking
   speakingSubscribers.forEach(cb => {
     try { cb(speaking) } catch {}
-  })
-  avatarEventBus.emit('voice.energy', { speaking, energy: speaking ? 0.32 : 0 })
-}
-
-function emitSpeechBoundary(text, event) {
-  const start = Number(event?.charIndex) || 0
-  const tail = String(text || '').slice(start)
-  const word = (tail.match(/[A-Za-z']+/) || [''])[0]
-  const vowelCount = (word.match(/[aeiouy]/gi) || []).length
-  const vowelRatio = word.length ? vowelCount / word.length : 0.25
-  const lengthLift = Math.min(0.18, word.length * 0.018)
-  avatarEventBus.emit('voice.energy', {
-    speaking: true,
-    energy: Math.min(1, 0.38 + vowelRatio * 0.44 + lengthLift),
-    word: word.slice(0, 24),
-    boundary: event?.name || 'word',
   })
 }
 
@@ -307,8 +289,6 @@ export function speakText(text, {
       notifySpeakingChange(true)
     }
 
-    utterance.onboundary = (event) => emitSpeechBoundary(chunks[index], event)
-
     utterance.onend = () => {
       if (operation.cancelled) return
       clearWatchdog()
@@ -462,8 +442,6 @@ export function createSpeechQueue({
       }
       notifySpeakingChange(true)
     }
-
-    utterance.onboundary = (event) => emitSpeechBoundary(chunk, event)
 
     utterance.onend = () => {
       if (operation.cancelled || operation !== currentOperation) return
