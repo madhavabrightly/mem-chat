@@ -4,9 +4,9 @@
 
 An AI-powered digital memory twin that stores fictional personal memories, retrieves relevant ones via embeddings and RAG, generates warm human-like responses, and provides real-time voice calls with VAD+ASR+TTS — all running on **AMD ROCm** compute.
 
-**Live demo:** https://gsm-traveling-delivering-coalition.trycloudflare.com
+**Live demo:** https://deranged-applaud-sloppy.ngrok-free.dev
 
-**GitHub:** https://github.com/madhavabrightly/twin-ai
+**GitHub:** https://github.com/madhavabrightly/mem-chat
 
 ---
 
@@ -139,32 +139,89 @@ The app includes a real-time 3D anime-style companion powered by Three.js + Reac
 
 ## Models
 
-All 9 models downloaded and loadable from ModelScope/HuggingFace:
+All 9 models downloaded and loadable from ModelScope/HuggingFace. Total ~16 GB on disk, all running locally on AMD ROCm:
 
-| Key | Model | Size | Status |
-|-----|-------|------|--------|
-| llm | Qwen/Qwen2.5-7B-Instruct | ~4 GB | ✅ Flash Attention 2, bfloat16 |
-| embedding | Qwen/Qwen3-Embedding-0.6B | ~0.6 GB | ✅ 1024-dim, normalized |
-| tts | iic/CosyVoice-300M | ~1.5 GB | ✅ Synthetic companion speech |
-| tts2 | iic/CosyVoice2-0.5B | ~2 GB | ✅ Enhanced TTS |
-| asr | iic/SenseVoiceSmall | ~0.5 GB | ✅ Voice transcription |
-| reranker | Qwen/Qwen3-Reranker-0.6B | ~0.6 GB | ✅ Re-ranking retrieved memories |
-| emotion | iic/emotion2vec_plus_large | ~2 GB | ✅ Emotion detection |
-| avatar_action | Qwen/Qwen3-0.6B | ~1.6 GB | ✅ Gesture direction |
-| avatar_video | AI-ModelScope/MuseTalk | ~3.4 GB | ✅ Lip-sync avatar video |
+| Key | Model | Size | Source | Purpose |
+|-----|-------|------|--------|---------|
+| **llm** | [Qwen/Qwen2.5-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) | ~4 GB | HuggingFace | Main chat LLM — Flash Attention 2, bfloat16, KV cache |
+| **embedding** | [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | ~0.6 GB | HuggingFace | 1024-dim normalized embeddings for RAG |
+| **tts** | [iic/CosyVoice-300M](https://www.modelscope.cn/models/iic/CosyVoice-300M) | ~1.5 GB | ModelScope | Synthetic companion speech (v1) |
+| **tts2** | [iic/CosyVoice2-0.5B](https://www.modelscope.cn/models/iic/CosyVoice2-0.5B) | ~2 GB | ModelScope | Enhanced TTS with better prosody |
+| **asr** | [iic/SenseVoiceSmall](https://www.modelscope.cn/models/iic/SenseVoiceSmall) | ~0.5 GB | ModelScope | Multilingual voice transcription (zh/en/ja/ko/yue) |
+| **reranker** | [Qwen/Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) | ~0.6 GB | HuggingFace | Re-ranks top-k retrieved memories for precision |
+| **emotion** | [iic/emotion2vec_plus_large](https://www.modelscope.cn/models/iic/emotion2vec_plus_large) | ~2 GB | ModelScope | Detects emotion from voice/audio |
+| **avatar_action** | [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | ~1.6 GB | HuggingFace | Directs avatar gestures/actions from text |
+| **avatar_video** | [AI-ModelScope/MuseTalk](https://www.modelscope.cn/models/AI-ModelScope/MuseTalk) | ~3.4 GB | ModelScope | Lip-sync avatar video generation |
 
-Models are stored **outside** the repo in `/workspace/memory_twin_models/` (excluded via `.gitignore`).
+**Model storage:** All models are stored **outside** the repo in `/workspace/memory_twin_models/` (excluded via `.gitignore`). Download scripts in `backend/scripts/` handle automatic fetching from ModelScope/HuggingFace.
+
+**AMD ROCm optimizations:**
+- `attn_implementation="flash_attention_2"` for LLM
+- `torch_dtype=torch.bfloat16` for all transformer models
+- `aiter` backend for ROCm-accelerated attention
+- KV cache enabled for fast multi-turn chat
+- Models loaded once at startup, kept warm in VRAM (51 GB total available)
 
 ---
 
-## Dataset Role (Important)
+## Datasets
 
-**The dataset is NOT used to train the model.** It serves as the **Memory Vault** — a collection of fictional memories that the system retrieves from via RAG.
+**The datasets are NOT used to train the model.** They serve as the **Memory Vault** — collections of fictional memories and dialogue patterns that the system retrieves from via RAG and uses for style intelligence.
+
+### Primary Dataset: Memory Vault (`memories.json`)
+
+A custom-curated dataset of **18 fictional personal memories** across 10 life categories:
+
+| Category | Count | Example |
+|----------|-------|---------|
+| Childhood | 2 | Learning to ride a bike, first day of school |
+| Family | 3 | Sunday dinners at Grandma's, family traditions |
+| Career | 2 | The promotion that almost wasn't, first job interview |
+| Advice | 2 | Advice under the stars, grandfather's wisdom |
+| Faith & Kindness | 2 | Acts of kindness, spiritual moments |
+| Humor | 2 | Funny family stories, embarrassing moments |
+| Personal | 2 | Personal reflections, life lessons |
+| Identity | 1 | Self-identity statements |
+| Explicit facts | 1 | Verifiable personal facts |
+| Rules | 1 | Behavioral rules/preferences |
+
+Each memory has: `memory_id`, `title`, `category`, `text`, `emotion`, `tags`, `source`, `created_at`.
+
+**Location:** `backend/data/memories.json` (embedded into ChromaDB on startup)
+
+### Secondary Datasets
 
 | Dataset | Role | Usage |
 |---------|------|-------|
 | `memories.json` (custom) | **Primary Memory Vault** | Embedded into ChromaDB for RAG retrieval |
 | Imported WhatsApp/JSON files | **Temporary Context** | sessionStorage, bounded & validated |
+| `nlp-corpus` (casual dialogue) | **Style Intelligence** | Detects casual markers → builds `style_hint` for LLM tone matching |
+| WhatsApp export parser | **Conversation Import** | Parses `_chat.txt` files → extracts messages → indexes in ChromaDB |
+
+### Dataset Statistics
+
+- **18 memories** in primary vault (10 categories)
+- **246 lines** of structured JSON
+- **~5 KB** total memory text
+- **1024-dim** embeddings per memory (Qwen3-Embedding-0.6B)
+- **Cosine similarity** for retrieval (HNSW index, tuned parameters)
+- **Top-k=6** default retrieval, re-ranked by Qwen3-Reranker-0.6B
+
+### Data Flow
+
+```
+memories.json (18 fictional memories)
+    ↓
+Qwen3-Embedding-0.6B → 1024-dim vectors
+    ↓
+ChromaDB (cosine, HNSW)
+    ↓
+User query → embed → top-k=6 retrieve → rerank → top-3
+    ↓
+Qwen2.5-7B-Instruct (with style_hint from nlp-corpus)
+    ↓
+Warm, contextual response
+```
 
 ---
 
